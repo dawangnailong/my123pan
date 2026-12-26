@@ -1,0 +1,9 @@
+node_modules/
+.claude/
+.firefox-profile/
+.firefox-mcp/
+*.log
+out/
+restored/
+*.my123pan.png
+.DS_Store

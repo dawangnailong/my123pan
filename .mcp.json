@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "firefox": {
+      "command": "bash",
+      "args": ["scripts/run-firefox-mcp.sh"]
+    }
+  }
+}

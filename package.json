@@ -1,0 +1,21 @@
+{
+  "name": "my123pan",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Disposable encrypted redundant-storage node on 123pan: encryption + PNG-LSB carrier + Firefox bridge extension.",
+  "type": "module",
+  "bin": {
+    "my123pan": "./src/cli.mjs"
+  },
+  "scripts": {
+    "selftest": "node src/cli.mjs selftest",
+    "pack": "node src/cli.mjs pack",
+    "unpack": "node src/cli.mjs unpack",
+    "bridge": "node src/cli.mjs bridge",
+    "status": "node src/cli.mjs status",
+    "test": "node test/run.mjs && node test/background-integration.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

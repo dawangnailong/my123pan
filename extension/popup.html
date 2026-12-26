@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>my123pan bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <h1>my123pan bridge</h1>
+  <p class="hint">本地 CLI 与 123云盘网页之间的桥接。先在终端运行 <code>node src/cli.mjs bridge</code>，把输出的 URL 和 token 填到这里。</p>
+
+  <label>
+    <span>Bridge URL</span>
+    <input id="bridgeUrl" type="text" placeholder="http://127.0.0.1:8787" autocomplete="off">
+  </label>
+  <label>
+    <span>Bridge token</span>
+    <input id="token" type="password" placeholder="从 bridge 终端输出复制" autocomplete="off">
+  </label>
+  <div class="row">
+    <button id="save">保存并重连</button>
+    <button id="testAuth" class="secondary">检查登录态</button>
+  </div>
+
+  <section id="status" class="status">
+    <div><span class="k">Bridge：</span><span id="bridgeState">读取中…</span></div>
+    <div><span class="k">最近轮询：</span><span id="lastPoll">—</span></div>
+    <div><span class="k">正在处理：</span><span id="processing">—</span></div>
+    <div><span class="k">登录态：</span><span id="authState">未检查</span></div>
+    <div><span class="k">最近结果：</span><span id="lastResult">—</span></div>
+    <div id="error" class="error"></div>
+  </section>
+
+  <p class="hint">提示：在 <code>https://yun.123pan.cn/</code> 登录 123 云盘并保持打开；扩展只从当前页面读取 <code>authorToken</code> / <code>LoginUuid</code> 来调用官方前端相同的接口。</p>
+  <script src="popup.js"></script>
+</body>
+</html>
