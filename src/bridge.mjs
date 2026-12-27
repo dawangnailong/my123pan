@@ -132,8 +132,9 @@ export function startBridgeServer({ port = 8787, host = "127.0.0.1", token, base
           action: "upload",
           blobId,
           filename,
-          remoteName: String(body.remoteName || filename),
-          parentFileID: Number(body.parentFileID || 0),
+          remoteName: String(body.remoteName || body.filename || filename),
+          parentFileId: Number(body.parentFileId ?? body.parentFileID ?? 0),
+          duplicate: body.duplicate !== undefined ? Number(body.duplicate) : undefined,
           size: data.length,
           md5: md5Hex(data),
           sha256: sha256Hex(data),
@@ -167,10 +168,59 @@ export function startBridgeServer({ port = 8787, host = "127.0.0.1", token, base
         const cmd = {
           id: crypto.randomUUID(),
           action: "list",
-          parentFileID: Number(body.parentFileID || 0),
+          parentFileId: Number(body.parentFileId ?? body.parentFileID ?? 0),
           limit: Number(body.limit || 100),
+          next: body.next ?? 0,
+          page: Number(body.page || 1),
+          trashed: Boolean(body.trashed),
+          search: body.search !== undefined && body.search !== null ? String(body.search) : "",
+          orderBy: body.orderBy || undefined,
+          orderDirection: body.orderDirection || undefined,
         };
         cmd.publicView = { ...cmd };
+        const reply = await enqueueCommand(cmd, Number(body.timeoutMs) || DEFAULT_TIMEOUT_MS);
+        return sendJson(res, 200, { ok: true, result: reply.result });
+      }
+      if (["mkdir", "rename", "move", "trash", "restore", "delete", "info"].includes(action)) {
+        const ids = (Array.isArray(body.fileIds) ? body.fileIds : body.fileId !== undefined ? [body.fileId] : [])
+          .map((x) => Number(x))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        const cmd = { id: crypto.randomUUID(), action, fileIds: ids };
+        if (action === "mkdir") {
+          cmd.name = String(body.name || "");
+          cmd.parentFileId = Number(body.parentFileId ?? body.parentFileID ?? 0);
+          if (!cmd.name) throw new Error("mkdir requires name");
+        }
+        if (action === "rename") {
+          cmd.name = String(body.name ?? body.newName ?? "");
+          if (!ids.length) throw new Error("rename requires fileId");
+          if (!cmd.name) throw new Error("rename requires name");
+        }
+        if (action === "move") {
+          if (!ids.length) throw new Error("move requires fileIds");
+          if (body.parentFileId === undefined || body.parentFileId === null) throw new Error("move requires parentFileId");
+          cmd.parentFileId = Number(body.parentFileId);
+        }
+        if (["trash", "restore", "delete", "info"].includes(action) && !ids.length) {
+          throw new Error(`${action} requires fileIds`);
+        }
+        cmd.publicView = { ...cmd };
+        const reply = await enqueueCommand(cmd, Number(body.timeoutMs) || DEFAULT_TIMEOUT_MS);
+        return sendJson(res, 200, { ok: true, result: reply.result });
+      }
+      if (action === "api") {
+        if (!body.path || !/^[a-zA-Z0-9_\/\-\[\]]+$/.test(String(body.path))) {
+          throw new Error("api action requires a valid path");
+        }
+        const cmd = {
+          id: crypto.randomUUID(),
+          action: "api",
+          method: String(body.method || "GET").toUpperCase(),
+          path: String(body.path),
+          query: body.query || undefined,
+          body: body.body,
+        };
+        cmd.publicView = { ...cmd, body: body.body ? "[payload]" : undefined };
         const reply = await enqueueCommand(cmd, Number(body.timeoutMs) || DEFAULT_TIMEOUT_MS);
         return sendJson(res, 200, { ok: true, result: reply.result });
       }
