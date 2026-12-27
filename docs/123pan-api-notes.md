@@ -1,171 +1,136 @@
-# 123pan 前端上传/下载入口笔记
+# 123pan 前端 API 笔记（2026-12 实测版）
 
-来源：
-- 官网首页 `https://www.123pan.com/` 与其前端 bundle（`umi.3c0fdbe0.js` 及按路由拆分的 `*.async.js`）
-- 云盘主站 `https://yun.123pan.cn/` 的前端 bundle（`app.3a6a3162308dd4f94876.1798204891.js`、`vendors-async-25020acd...chunk.js` 等）
-- 用 Firefox DevTools MCP（`@mozilla/firefox-mcp@0.11.2`，headless Firefox 153 + geckodriver 0.37.1）打开 `https://yun.123pan.cn/` 时捕获的网络请求
-
-> 说明：以下字段名来自官方前端源码和未登录状态下的网络抓包；上传/下载接口需要登录态，本仓库没有真实账号，因此带 ⚠ 的响应处理是按前端代码推断的，需要登录后验证。
+来源：`https://yun.123pan.cn/` 生产前端 bundle（`app.3a6a3162308dd4f94876.1798204891.js`、`vendors-initial...js`、`runtime.js` 及懒加载 chunk），以及在已登录免费账号上通过扩展逐条实测。
 
 ## 1. 域名与鉴权
 
 | 用途 | 地址 |
 |---|---|
-| 登录页 | `https://user.123pan.cn/centerlogin?redirect_url=...` |
 | 云盘前端 | `https://yun.123pan.cn/` |
-| 前端请求的 API base（生产环境） | `https://api.123278.com/b/api/` |
-| 开发/金丝雀等环境 | 见 bundle 里 `api.123pan.cn` / `api.123278.com` / `*canary*` 列表，不要在扩展里默认使用 |
+| API base（生产） | `https://api.123278.com/b/api/` |
 | 静态资源 | `https://statics.123pan.com/123pan-resources/prod/...` |
 
-鉴权信息（官方前端 `yun.123pan.cn`）：
-- `localStorage.authorToken`：以 `Authorization: Bearer <authorToken>` 发送。
-- `localStorage.LoginUuid`：作为 `LoginUuid` 请求头发送。
-- 通用请求头：
+鉴权取自页面 `localStorage`：
+- `authorToken` → `Authorization: Bearer <authorToken>`
+- `LoginUuid` → `LoginUuid` 请求头
+
+通用请求头：
 
 ```http
 platform: web
 App-Version: 3
 LoginUuid: <localStorage.LoginUuid>
 Authorization: Bearer <localStorage.authorToken>
-Content-Type: application/json;charset=UTF-8
+Content-Type: application/json;charset=UTF-8   (POST)
 ```
 
-- 请求同时带站点 cookie（`credentials: "include"`）。
-- 实测（Firefox MCP 临时安装扩展、页面写入假 authorToken）：`GET file/list/new` 能到达 `https://api.123278.com/b/api/file/list/new` 并返回 `{ "code": 401, "message": "未登录" }`；说明 base、`platform` / `App-Version` / `Authorization` 头与错误链路已被服务端识别（成功路径仍需真实登录）。
-- MCP 临时安装扩展（Firefox 153.8）后，扩展 background 若长时间无内容页心跳，MV3 事件页会被挂起；本项目用 `content.js` 15 秒心跳 + `alarms` 1 分钟兜底保持 bridge 长轮询。
-- 未登录访问 `https://yun.123pan.cn/` 会 302 到 `https://user.123pan.cn/centerlogin?...`；登录页会用阿里云滑块/设备风控（`cloudauth-device-dualstack...`、`1gkapk.captcha-open.aliyuncs.com`）。
-- 前端发出的 GET 请求有时还会附加一个随机 query 参数（例如 `?3704719973=1798255878-...`），看起来是防缓存/追踪用的，不是鉴权本身。POST 请求的 body 见下。
+请求带站点 cookie（`credentials: "include"`）。
 
-## 2. 上传流程（已从 `vendors-async-25020acd` 的 UploadClient 还原）
+## 2. 请求签名 `dykey`（必须）
 
-上传走一套 OSS 预签名分片流程，接口都在同一个 `API_BASE` 下：
+前端 axios 拦截器给**每个**请求附加首个 query 参数 `<h>=<o>-<n>-<sig>`，缺失时服务端返回 `{"code":-1,"message":"非法请求"}`。
 
-1. **创建上传任务**
-   `POST upload/v1/oss/file/create`
-
-   ```json
-   {
-     "etag": "<文件 MD5 十六进制>",
-     "filename": "cover.png",
-     "parentFileID": 0,
-     "size": 123456,
-     "type": 1
-   }
-   ```
-
-   响应 `{ code: 0, data: ... }`：
-   - 若 `data.reuse === true`：秒传，`data.Info` 里是文件信息。
-   - 否则需要 `data.preuploadID` 和 `data.sliceSize`（单位字节）。
-
-2. **逐片取预签名 URL 并 PUT 分片**
-   `POST upload/v1/oss/file/get_upload_url`
-
-   ```json
-   { "preuploadID": "...", "sliceNo": 1 }
-   ```
-
-   响应 `data.presignedURL`。对 `presignedURL` 直接：
-
-   ```http
-   PUT <presignedURL>
-   Content-Length: <分片长度>
-
-   <分片原始字节>
-   ```
-
-   分片序号从 1 开始，每片大小为 `sliceSize`。浏览器端用 XHR `PUT`，响应头里的 `ETag` 被前端记录，但前端最后的 `upload_complete` 只发送 `preuploadID`。
-
-   ⚠ 预签名 URL 的域名不一定是主 API 域；扩展需要 `<all_urls>` 或动态权限才能跨域 PUT。
-
-3. **完成上传**
-   `POST upload/v1/oss/file/upload_complete`
-
-   ```json
-   { "preuploadID": "..." }
-   ```
-
-   - 如果 `data.async` 为真或 `data` 中没有文件信息，则轮询：
-
-4. **轮询异步合并结果**
-   `POST upload/v1/oss/file/upload_async_result`
-
-   ```json
-   { "preuploadID": "..." }
-   ```
-
-   直到 `data.completed === true`。
-
-辅助接口：
-- `POST upload/v1/oss/file/list_upload_parts` `{ "preuploadID": "..." }` → 断点续传时列已上传分片。
-- `POST upload/v1/oss/file/mkdir` → 创建文件夹（个人空间）。
-- 旧版文件夹创建仍走 `file/upload_request`，例如创建文件夹体：
-  `{ "driveId": 0, "etag": "", "fileName": "...", "parentFileId": 0, "size": 0, "type": 1, "duplicate": 1, "NotReuse": true, "event": "...", "operateType": 16, ... }`
-
-## 3. 文件列表
-
-`GET file/list/new`（查询参数，官方前端通过 axios GET 发送），常用参数：
-
-```text
-driveId=0
-parentFileId=0
-limit=100
-next=0
-Page=1
-orderBy=update_time
-orderDirection=desc
-trashed=false
-SearchData=
-OnlyLookAbnormalFile=0
-event=homeListFile
-operateType=1
-inDirectSpace=false
-fileCategory=0
-isSearchOrder=false
-fileTypes[]=0
+```
+o   = round((Date.now() + 60*tzOffsetMin*1000 + 288e5) / 1000)      // 北京时间秒级时间戳
+n   = round(1e7 * Math.random())
+ts  = o * 1000
+d   = new Date(ts + 60e3*new Date(ts).getTimezoneOffset() + 36e5*8)
+f   = yyyy + MM + dd + HH + mm                                      // 12 位数字串（UTC+8 时间）
+p   = f 的每一位数字经 "a,d,e,f,g,h,l,m,y,i,j,n,o,p,k,q,r,s,t,u,b,c,v,w,s,z" 映射为字母
+h   = crc32(p)                                                       // 十进制字符串
+sig = crc32(`${o}|${n}|${pathname}|${platform}|${appVersion}|${h}`) // pathname 含 /b/api/ 前缀
 ```
 
-响应 `{ code: 0, data: { InfoList: [...], Next: ... } }`（字段大小写按前端兼容代码为 `InfoList` / `Info` / `info`）。本仓库的扩展调用后原样返回 JSON。
+例：`?4215348037=1798334810-7546301-1466060657`。GET 带 params 时前端把签名放进 params；POST / 无 params 的 GET 追加到 URL。本扩展统一把签名作为 URL 第一个 query 参数。
 
-## 4. 下载流程
+## 3. 文件列表 `GET file/list/new`
 
-1. **文件元数据**（如果命令行没传）：
-   `POST file/info`
+参数（`parentFileId`、`trashed`、`SearchData`、分页游标 `next`/`Page` 均实测可用）：
+
+```
+driveId=0 & limit=100 & next=0 & Page=1
+orderBy=update_time & orderDirection=desc
+parentFileId=<id> & trashed=false
+SearchData=<关键词或空>
+event=homeListFile            // 回收站列表用 event=recycleListFile & trashed=true
+operateType=1 & inDirectSpace=false & fileCategory=0 & isSearchOrder=false
+OnlyLookAbnormalFile=0 & fileTypes[]=0
+```
+
+响应 `data`：`InfoList[]`（`FileId/FileName/Type(1=目录)/Size/Etag/S3KeyFlag/ParentFileId/Trashed/UpdateAt/AbsPath/...`）、`Next`（游标字符串，`"-1"` 表示结束）、`Len`、`IsFirst`、`Total`。搜索时响应额外含 `searchTotal` 等字段。
+
+## 4. 文件信息 `POST file/info`
+
+```json
+{ "fileIdList": [ { "fileId": 43417440 } ] }
+```
+
+对象数组（旧的数字数组会得到 `infoList: []`），响应 `data.infoList[]`。
+
+## 5. 上传（新协议，实测通过）
+
+前端上传器模块（`vendors-initial` module 66856）流程：
+
+1. 计算文件 MD5 → `etag`。
+2. `POST file/upload_request`
 
    ```json
-   { "fileIdList": [123456] }
+   { "driveId": 0, "etag": "<md5>", "fileName": "x.png", "parentFileId": 0,
+     "size": 12345, "type": 0, "RequestSource": null, "duplicate": 1 }
    ```
 
-   前端兼容读取 `data.infoList[0]` / `data.InfoList[0]` / `data.Info` 等字段，取 `FileId`、`Etag`、`S3KeyFlag`、`Type`、`FileName`、`Size`。
+   - `duplicate`：冲突时 `1` 保留两份（服务端自动改名 `name(1).png`）、`2` 覆盖；不传时冲突返回 `code=5060`。
+   - 响应 `data`：`Key`、`Bucket`、`FileId`、`UploadId`、`StorageNode`、`SliceSize`、`UploadFileStatus`、`Reuse`、`Info`。
+   - `Reuse=true` 且 `Info` 存在 → 秒传/已存在，直接拿 `Info.FileId`（冲突保留两份/覆盖重试后也走这条路）。
+   - `UploadFileStatus === 255` → 服务端已在合并，跳过上传直接轮询结果。
+3. 分片：
+   - 文件 `size <= SliceSize` 为单分片，否则多分片（实测 16 MiB 一片，18,000,000 字节文件切 2 片）。
+   - 多分片可先 `POST file/s3_list_upload_parts` `{bucket,key,uploadId,StorageNode}` 断点续传（`data.Parts[]`，分片完成条件 `Size == SliceSize || (最后一片 && Size != 0)`）。
+   - `POST file/s3_upload_object/auth`（单分片）或 `POST file/s3_repare_upload_parts_batch`（多分片）：
 
-2. **取得下载地址**（新版）：
-   `POST v2/file/download_info`
+     ```json
+     { "bucket": "...", "key": "...", "partNumberStart": 1, "partNumberEnd": 3,
+       "uploadId": "...", "StorageNode": "..." }
+     ```
+
+     响应 `data.presignedUrls`（键为分片号字符串，1 起始）与 `data.headers`。
+   - 对每个分片 `PUT presignedUrls[n]`（带上 `headers`），从响应头取 `ETag`。
+4. `POST file/upload_complete/v2`（实测成功）：
 
    ```json
-   {
-     "driveId": 0,
-     "etag": "<Etag>",
-     "fileId": 123456,
-     "s3keyFlag": "<S3KeyFlag>",
-     "type": 0,
-     "fileName": "cover.png",
-     "size": 123456
-   }
+   { "fileId": 700, "bucket": "...", "fileSize": 12345, "key": "...",
+     "isMultipart": true, "uploadId": "...", "StorageNode": "..." }
    ```
 
-   响应 `{ code: 0, data: { DownloadUrl: "..." } }`。旧接口 `file/download_info` 字段相同。
+   响应 `data.file_info` 存在即最终结果；否则轮询 `GET file/upload_complete/result`（query 同 body，间隔 `data.duration ?? 2`s，上限 900s）直至 `data.file_info`。
+5. 建目录：同一 `file/upload_request`，`{driveId:0, etag:"", size:0, type:1, duplicate:1, RequestSource:null, fileName, parentFileId}`，响应 `data.Info.FileId`。
 
-   前端对 `DownloadUrl` 可能返回的 JSON 还会再取 `redirect_url`；扩展已做最多 4 层 JSON 跳转跟随。
+旧版 `upload/v1/oss/file/*` 接口已不再对应现网前端。
 
-3. 下载得到的文件流按原始字节保存（不修改内容）。
+## 6. 下载 `POST v2/file/download_info`
 
-其他相关接口（仅从 bundle 中看到，未实现）：
-- `v2/file/batch_download_info`：批量下载。
-- `file/download/traffic/check`、`share/download/traffic/check`：下载流量检查。
-- `restful/goapi/v1/file/selfDownload/info`、`shareDownload/info`：分享/自下载信息。
-- `v2/file/upload_complete`? 未发现；上传完成走 OSS 路径。
+```json
+{ "driveId": 0, "etag": "...", "fileId": 43417440, "s3keyFlag": "...",
+  "type": 0, "fileName": "...", "size": 1526178070 }
+```
 
-## 5. 与官方网页行为的差异（务必知悉）
+响应 `data`：`dispatchList[0].prefix + downloadPath` 组成下载 URL（也兼容 `DownloadUrl`）。旧接口 `file/download_info` 作为 fallback。免费账号下载流量用尽时返回 `code=5113 抱歉！自用下载流量不足...`。
 
-- 扩展只复用官方前端已登录页面的 `authorToken` 与 `LoginUuid`，不破解登录、验证码或签名。
-- 扩展对请求做了最小实现，不包含官方前端的埋点、风控参数、随机 query 参数和部分重试逻辑；服务端若校验这些参数，接口可能返回业务错误，错误会原样通过 bridge 返回给 CLI。
-- 测试时请先打开 `https://yun.123pan.cn/` 确认已登录，再在扩展弹窗点击“检查登录态”，并先用自家小文件测试 `list`、`upload`、`download`。
+## 7. 文件操作（均已实测）
+
+| 操作 | 接口 | body |
+|---|---|---|
+| 重命名 | `POST file/rename` | `{driveId:0, fileId, fileName, duplicate:1, RequestSource:null}` |
+| 移动 | `POST file/mod_pid` | `{RequestSource:null, event:"fileMove", fileIdList:[{FileId}], operatePlace:1, parentFileId}` |
+| 移入回收站 | `POST file/trash` | `{RequestSource:null, driveId:0, event:"intoRecycle", fileTrashInfoList:[{FileId}], operatePlace:1, operation:true}` |
+| 从回收站还原 | `POST file/trash` | `{driveId:0, fileTrashInfoList:[{FileId}], operation:false, event:"recycleRestore", operatePlace:1, RequestSource:null, safeBox:false}` |
+| 彻底删除 | `POST file/delete` | `{fileIdList:[{fileId}], event:"recycleDelete", operatePlace:1, RequestSource:null, vCode?}` |
+| 还原到指定目录 | `POST file/recover/by_path` | `{parentFileId, fileIds:[id]}` |
+| 清空回收站 | `POST file/trash_delete_all` | `{event:"recycleClear", RequestSource:null, vCode?}` |
+
+注意：免费账号（无回收站权益）执行 `file/trash` 后文件会被直接永久清理，`list --trashed` 为空且 `file/info` 返回空列表。
+
+## 8. 前端页面细节
+
+- 请求拦截器统一注入 `dykey` 签名；响应拦截器处理业务错误码（如 5113 下载流量、401 未登录、5060 重名冲突）。
+- 文件操作 UI（context menu、移动、重命名、批量重命名、删除确认）在 `app*.js` 及 `src_file_actions_*` 懒加载 chunk 中，调用形态见上表。

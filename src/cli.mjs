@@ -19,9 +19,19 @@ Usage:
   my123pan bridge [--port 8787] [--new-token]
   my123pan status [--bridge URL] [--token TOKEN]
   my123pan ping
-  my123pan upload <file> [--name remote.png] [--parent 0]
+  my123pan upload <file> [--name remote.png] [--parent 0] [--duplicate 1|2]
   my123pan download <fileId> -o <out.png> [--etag E --s3key K --type T --file-name N --size S]
-  my123pan list [--parent 0] [--limit 100] [--json]
+  my123pan list [--parent 0] [--limit 100] [--all] [--recursive]
+                [--trashed] [--search TEXT] [--next N] [--page N]
+                [--order-by update_time|file_name|size] [--order-direction desc|asc] [--json]
+  my123pan mkdir <name> [--parent 0]
+  my123pan rename <fileId> <newName>
+  my123pan move <fileId...> --to <parentFileId>
+  my123pan trash <fileId...>        move to recycle bin
+  my123pan restore <fileId...>      restore from recycle bin
+  my123pan delete <fileId...>       permanently delete (must be in recycle bin)
+  my123pan info <fileId...> [--json]
+  my123pan api <GET|POST> <api-path> [--query k=v ...] [--body '<json>'] [--json]
 
 Encryption / carrier options:
   -p, --pass <passphrase>       Passphrase (or env MY123PAN_PASS / --pass-file FILE)
@@ -215,19 +225,34 @@ async function cmdPing(opts) {
   console.log(JSON.stringify(r, null, 2));
 }
 
+async function cmdCommand(body, opts, defaultTimeout = 120000) {
+  const { baseUrl, token } = resolveBridge(opts);
+  const timeoutMs = opt(opts, "timeout") !== undefined ? num(opts.timeout, defaultTimeout) : defaultTimeout;
+  body.timeoutMs = timeoutMs;
+  return await bridgeRequest({ baseUrl, token, path: "/api/command", method: "POST", body, timeoutMs: timeoutMs + 10000 });
+}
+
+function parseIds(positional, what) {
+  if (positional.length < 1) throw new Error(`${what} needs at least one fileId`);
+  return positional.map((s) => {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) throw new Error(`invalid fileId: ${s}`);
+    return n;
+  });
+}
+
 async function cmdUpload(positional, opts) {
   if (positional.length < 1) throw new Error("upload needs a file");
-  const { baseUrl, token } = resolveBridge(opts);
   const filePath = path.resolve(positional[0]);
   const body = {
     action: "upload",
     filePath,
     remoteName: opt(opts, "name", "remote-name") || path.basename(filePath),
-    parentFileID: num(opt(opts, "parent"), 0),
-    timeoutMs: opt(opts, "timeout") !== undefined ? num(opts.timeout, 300000) : undefined,
+    parentFileId: num(opt(opts, "parent"), 0),
   };
+  if (opts.duplicate !== undefined) body.duplicate = num(opts.duplicate, 1);
   console.log(`enqueue upload ${filePath} -> 123pan as ${body.remoteName} ...`);
-  const r = await bridgeRequest({ baseUrl, token, path: "/api/command", method: "POST", body, timeoutMs: (body.timeoutMs || 300000) + 10000 });
+  const r = await cmdCommand(body, opts, 300000);
   console.log(JSON.stringify(r, null, 2));
 }
 
@@ -254,27 +279,175 @@ async function cmdDownload(positional, opts) {
   console.log(JSON.stringify(r, null, 2));
 }
 
-async function cmdList(positional, opts) {
-  const { baseUrl, token } = resolveBridge(opts);
+async function fetchListPage(opts, { parentFileId, next, page, trashed, search, limit, orderBy, orderDirection }) {
   const body = {
     action: "list",
-    parentFileID: num(opt(opts, "parent"), 0),
-    limit: num(opt(opts, "limit"), 100),
-    timeoutMs: opt(opts, "timeout") !== undefined ? num(opts.timeout, 120000) : undefined,
+    parentFileId,
+    limit: limit ?? 100,
+    next: next ?? 0,
+    page: page ?? 1,
+    trashed: Boolean(trashed),
   };
-  const r = await bridgeRequest({ baseUrl, token, path: "/api/command", method: "POST", body, timeoutMs: (body.timeoutMs || 120000) + 10000 });
-  if (opts.json) { console.log(JSON.stringify(r.result, null, 2)); return; }
+  if (search) body.search = search;
+  if (orderBy) body.orderBy = orderBy;
+  if (orderDirection) body.orderDirection = orderDirection;
+  const r = await cmdCommand(body, opts, 120000);
   const result = r.result || {};
   const data = result.data || result;
-  const list = data.InfoList || data.infoList || data.list || [];
-  if (!Array.isArray(list)) { console.log(JSON.stringify(result, null, 2)); return; }
-  for (const f of list) {
-    const id = f.FileId ?? f.fileId ?? "?";
-    const name = f.FileName ?? f.fileName ?? "?";
-    const size = f.Size ?? f.size ?? "?";
-    const type = f.Type ?? f.type ?? "?";
-    console.log(`${id}\t${type}\t${size}\t${name}`);
+  return { result, data, list: Array.isArray(data.InfoList) ? data.InfoList : [] };
+}
+
+function printFileRow(f, depth = 0) {
+  const id = f.FileId ?? "?";
+  const name = f.FileName ?? "?";
+  const size = f.Size ?? 0;
+  const isDir = Number(f.Type) === 1;
+  const kind = isDir ? "dir" : "file";
+  const updated = f.UpdateAt ? String(f.UpdateAt).replace("T", " ").slice(0, 19) : "";
+  console.log(`${"  ".repeat(depth)}${id}\t${kind}\t${isDir ? "-" : human(Number(size) || 0)}\t${updated}\t${name}${f.Trashed ? "\t[trashed]" : ""}`);
+}
+
+async function listAllPages(opts, base, maxPages = 500) {
+  const out = [];
+  let next = base.next ?? 0;
+  let page = base.page ?? 1;
+  for (let i = 0; i < maxPages; i++) {
+    const { data, list } = await fetchListPage(opts, { ...base, next, page });
+    out.push(...list);
+    const nextCursor = data.Next ?? data.next;
+    if (!list.length) break;
+    if (nextCursor === undefined || nextCursor === null) break;
+    const cur = String(nextCursor);
+    if (cur === "-1" || cur === "" || cur === String(next)) break;
+    next = nextCursor;
+    page++;
   }
+  return out;
+}
+
+async function cmdList(positional, opts) {
+  const wantAll = Boolean(opts.all);
+  const recursive = Boolean(opts.recursive);
+  const base = {
+    parentFileId: num(opt(opts, "parent"), 0),
+    limit: num(opt(opts, "limit"), 100),
+    next: opt(opts, "next") !== undefined ? num(opts.next, 0) : 0,
+    page: num(opt(opts, "page"), 1),
+    trashed: Boolean(opts.trashed),
+    search: opt(opts, "search", "s") !== undefined ? String(opt(opts, "search", "s")) : "",
+    orderBy: opts["order-by"] !== undefined ? String(opts["order-by"]) : undefined,
+    orderDirection: opts["order-direction"] !== undefined ? String(opts["order-direction"]) : undefined,
+  };
+  if (opts.json && !wantAll && !recursive) {
+    const { result } = await fetchListPage(opts, base);
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (!wantAll && !recursive) {
+    const { list, data } = await fetchListPage(opts, base);
+    for (const f of list) printFileRow(f);
+    if (data.Next !== undefined) console.error(`# next=${data.Next} total=${data.Total ?? "?"} count=${list.length}`);
+    return;
+  }
+  if (!recursive) {
+    const list = await listAllPages(opts, base);
+    if (opts.json) { console.log(JSON.stringify(list, null, 2)); return; }
+    for (const f of list) printFileRow(f);
+    console.error(`# ${list.length} entries`);
+    return;
+  }
+  // Recursive BFS over folders. Each emitted entry carries its parent chain in `_path`.
+  const all = [];
+  const queue = [{ id: base.parentFileId, depth: 0, prefix: "" }];
+  const visited = new Set();
+  while (queue.length) {
+    const cur = queue.shift();
+    if (visited.has(cur.id)) continue;
+    visited.add(cur.id);
+    const list = await listAllPages(opts, { ...base, parentFileId: cur.id, next: 0, page: 1 });
+    for (const f of list) {
+      const rel = cur.prefix ? `${cur.prefix}/${f.FileName}` : `/${f.FileName}`;
+      const entry = { ...f, _path: rel, _depth: cur.depth };
+      all.push(entry);
+      if (Number(f.Type) === 1 && !f.Trashed) queue.push({ id: f.FileId, depth: cur.depth + 1, prefix: rel });
+    }
+  }
+  if (opts.json) { console.log(JSON.stringify(all, null, 2)); return; }
+  for (const f of all) printFileRow(f, f._depth);
+  console.error(`# ${all.length} entries (recursive)`);
+}
+
+async function cmdMkdir(positional, opts) {
+  if (positional.length < 1) throw new Error("mkdir needs a folder name");
+  const body = {
+    action: "mkdir",
+    name: positional.join(" "),
+    parentFileId: num(opt(opts, "parent"), 0),
+  };
+  const r = await cmdCommand(body, opts, 60000);
+  console.log(JSON.stringify(r.result, null, 2));
+}
+
+async function cmdRename(positional, opts) {
+  if (positional.length < 2) throw new Error("rename needs <fileId> <newName>");
+  const [fileId] = parseIds([positional[0]], "rename");
+  const body = { action: "rename", fileId, name: positional.slice(1).join(" ") };
+  const r = await cmdCommand(body, opts, 60000);
+  console.log(JSON.stringify(r.result, null, 2));
+}
+
+async function cmdMove(positional, opts) {
+  const ids = parseIds(positional, "move");
+  const to = opt(opts, "to", "parent");
+  if (to === undefined) throw new Error("move needs --to <parentFileId>");
+  const body = { action: "move", fileIds: ids, parentFileId: num(to, 0) };
+  const r = await cmdCommand(body, opts, 60000);
+  console.log(JSON.stringify(r.result, null, 2));
+}
+
+async function cmdTrashLike(action, positional, opts, time = 60000) {
+  const ids = parseIds(positional, action);
+  const r = await cmdCommand({ action, fileIds: ids }, opts, time);
+  console.log(JSON.stringify(r.result, null, 2));
+}
+
+async function cmdInfo(positional, opts) {
+  const ids = parseIds(positional, "info");
+  const r = await cmdCommand({ action: "info", fileIds: ids }, opts, 60000);
+  const result = r.result || {};
+  if (opts.json) { console.log(JSON.stringify(result, null, 2)); return; }
+  const list = result.data?.infoList || result.data?.InfoList || [];
+  if (!Array.isArray(list) || !list.length) { console.log(JSON.stringify(result, null, 2)); return; }
+  for (const f of list) {
+    const size = f.Size ?? f.size ?? 0;
+    console.log(JSON.stringify({
+      FileId: f.FileId, FileName: f.FileName, Type: f.Type, Size: f.Size ?? size,
+      Etag: f.Etag, S3KeyFlag: f.S3KeyFlag, ParentFileId: f.ParentFileId,
+      Trashed: f.Trashed, UpdateAt: f.UpdateAt,
+    }));
+  }
+}
+
+async function cmdApi(positional, opts) {
+  if (positional.length < 2) throw new Error("api needs <method> <api-path>");
+  const { baseUrl, token } = resolveBridge(opts);
+  const query = {};
+  const rawQuery = opts.query === undefined ? [] : [].concat(opts.query);
+  for (const q of rawQuery) {
+    for (const pair of String(q).split("&")) {
+      if (!pair) continue;
+      const i = pair.indexOf("=");
+      if (i === -1) query[pair] = "";
+      else query[pair.slice(0, i)] = pair.slice(i + 1);
+    }
+  }
+  const body = opts.body !== undefined ? JSON.parse(String(opts.body)) : undefined;
+  const r = await bridgeRequest({
+    baseUrl, token, path: "/api/command", method: "POST",
+    body: { action: "api", method: positional[0], path: positional[1], query, body, timeoutMs: 60000 },
+    timeoutMs: 70000,
+  });
+  console.log(JSON.stringify(r.result, null, 2));
 }
 
 async function main() {
@@ -294,6 +467,14 @@ async function main() {
     case "upload": await cmdUpload(positional, opts); break;
     case "download": await cmdDownload(positional, opts); break;
     case "list": await cmdList(positional, opts); break;
+    case "mkdir": await cmdMkdir(positional, opts); break;
+    case "rename": await cmdRename(positional, opts); break;
+    case "move": await cmdMove(positional, opts); break;
+    case "trash": await cmdTrashLike("trash", positional, opts); break;
+    case "restore": await cmdTrashLike("restore", positional, opts); break;
+    case "delete": await cmdTrashLike("delete", positional, opts); break;
+    case "info": await cmdInfo(positional, opts); break;
+    case "api": await cmdApi(positional, opts); break;
     default: throw new Error(`unknown command: ${cmd}\n\n${HELP}`);
   }
 }

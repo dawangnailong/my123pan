@@ -37,10 +37,16 @@ node src/cli.mjs unpack ./out/cover.png -o ./restored/secret.bin
 Firefox：加载 extension/ 临时扩展 → 打开并登录 https://yun.123pan.cn/
    → 点击扩展图标 → 粘贴 URL/token → 保存并重连 → “检查登录态”
    ▼
-终端 B：node src/cli.mjs list
-        node src/cli.mjs upload out/cover.png --name cover.png
+终端 B：node src/cli.mjs list [--all] [--recursive] [--search 关键词]
+        node src/cli.mjs mkdir 目录名 [--parent 0]
+        node src/cli.mjs upload out/cover.png --name cover.png [--parent 0] [--duplicate 1|2]
         node src/cli.mjs download <fileId> -o restored/cover.png
         node src/cli.mjs unpack restored/cover.png -o restored/secret.bin
+        node src/cli.mjs rename <fileId> 新名
+        node src/cli.mjs move <fileId...> --to <parentFileId>
+        node src/cli.mjs info <fileId...>
+        node src/cli.mjs trash <fileId...> / restore <fileId...> / delete <fileId...>
+        node src/cli.mjs api GET file/list/new --query 'limit=5'
 ```
 
 临时加载扩展（Firefox 153 ESR）：`about:debugging#/runtime/this-firefox` → “临时载入附加组件” → 选择 `extension/manifest.json`。也可以使用 web-ext：
@@ -72,7 +78,7 @@ npx web-ext run --source-dir extension --firefox /usr/bin/firefox
 ├── .mcp.json
 ├── scripts/run-firefox-mcp.sh
 ├── src/
-│   ├── cli.mjs          # 命令行入口：pack/unpack/selftest/bridge/upload/download/list/status
+│   ├── cli.mjs          # 命令行入口：pack/unpack/selftest/bridge/upload/download/list/mkdir/rename/move/trash/restore/delete/info/api/status
 │   ├── crypto.mjs       # AES-256-GCM + scrypt，格式 M123PAN1
 │   ├── png.mjs          # 纯 Node PNG 编解码 + 渐变封面生成
 │   ├── carrier.mjs      # PNG RGB LSB 隐写帧（MPS1 头 + SHA-256 截断校验）
@@ -113,7 +119,7 @@ npx web-ext run --source-dir extension --firefox /usr/bin/firefox
 
 ## Bridge 协议摘要
 
-- `GET /v1/next?token=...&wait=25`：扩展长轮询取命令（`upload` / `download` / `list` / `ping`）。
+- `GET /v1/next?token=...&wait=25`：扩展长轮询取命令（`upload` / `download` / `list` / `mkdir` / `rename` / `move` / `trash` / `restore` / `delete` / `info` / `api` / `ping`）。
 - `POST /v1/result?token=...`：扩展回传 `{id, ok, result|error}`。
 - `GET /v1/blob/:id?token=...`：上传时扩展从 bridge 拉原始文件流。
 - `POST /v1/blob/:id?token=...`：下载时扩展把原始字节写回 bridge（bridge 写入 CLI 指定的 `savePath`）。
@@ -122,21 +128,21 @@ npx web-ext run --source-dir extension --firefox /usr/bin/firefox
 
 所有监听都绑定 `127.0.0.1`；token 不会出现在仓库里。
 
-## 已验证（含 Firefox MCP 实测）
+## 已验证（真实免费账号端到端实测）
 
-- 离线单测：`npm test`（加密/隐写往返、错误口令/损坏拒绝、bridge、mock 123pan API 的 background 上传分片/下载/列表/弹窗消息）。
-- `web-ext lint --source-dir extension`：0 errors / 0 warnings / 0 notices。
-- Firefox MCP 实测（headless Firefox 153.8 ESR，`install_extension` 临时安装）：
-  - 扩展成功安装并连接本地 bridge（`node src/cli.mjs status` → `extensionConnected: true`）；
-  - 在 `https://www.123pan.com/` 页面写入测试 `authorToken` / `LoginUuid` 后，`node src/cli.mjs ping` 经 content script → background → bridge 返回成功；
-  - `node src/cli.mjs list` 真实请求到达 `https://api.123278.com/b/api/file/list/new`，使用假 token 返回业务错误 `code=401 未登录` 并经 bridge 原样回传——证明 API 地址、请求头与错误链路正确（成功路径需要真实登录）。
-  - 发现并修复了 Firefox MV3 事件页 30 秒挂起导致长轮询停止的问题：`content.js` 心跳 + `alarms` 兜底后，等待 40 秒以上 `ping` 仍成功。
+- 离线单测：`npm test`（加密/隐写往返、错误口令/损坏拒绝、bridge、mock 123pan API 的 background 上传分片/列表/管理命令/下载/弹窗消息）。
+- 真实账号（2026-12，Firefox 162 + 临时扩展 + 本地 bridge）：
+  - 请求签名 `dykey`（CRC32 时间串 + `o|n|path|web|3|h`）已在 `extension/background.js` 实现，`file/list/new`、`file/info` 等正常返回 `code=0`；
+  - `pack` → `upload`（新协议 `file/upload_request → s3_upload_object/auth 或 s3_repare_upload_parts_batch → PUT → upload_complete/v2 → upload_complete/result`）实测成功：1.49 MiB PNG 单分片、18,000,000 字节文件 2 分片；重名冲突自动 `duplicate:1` 改名 `name(1).png`，`--duplicate 2` 覆盖成功；
+  - `list` 单页 / `--all` / `--recursive` / `--search` / `--trashed`、`mkdir`、`rename`、`move`、`trash`、`info` 均实测成功；
+  - 免费账号无回收站权益：`trash` 后文件直接永久清理（`list --trashed` 为空，`info` 返回空 `infoList`）；
+  - `download` 走到 `v2/file/download_info` 时免费账号因“自用下载流量不足”返回 `code=5113`，属账号配额限制；下载代码路径沿用第一轮已验证的 `dispatchList[0].prefix + downloadPath` 解析。
 
-## 已知限制 / 待验证
+## 已知限制
 
-1. **需要登录**：扩展依赖已登录页面里的 `authorToken`；未登录时 `list/upload/download` 会返回明确的错误。
-2. **上传/下载响应格式按前端源码推断**：上传走 `upload/v1/oss/file/create → get_upload_url → PUT presignedURL → upload_complete → upload_async_result`；下载走 `v2/file/download_info`（旧接口 `file/download_info` fallback）。因为本仓库没有用户的 123pan 账号，尚未做真实登录端到端验证；若报业务错误，请先用弹窗“检查登录态”和 `node src/cli.mjs list` 定位。
-3. **扩展权限较宽**：`host_permissions: ["<all_urls>"]` 是为了兼容预签名上传/下载的任意 CDN 域名；仅建议本机临时加载使用。
-4. **抗检测强度有限**：见 `docs/anti-detection.md`；不要把它当成“不可识别加密”的保证。
-5. **明文可压缩性**：已压缩/随机明文不会被 deflate 缩小，PNG 体积膨胀更明显。
-6. 自测只覆盖离线加密/隐写/桥逻辑，不包含对 123pan 线上账号的写入测试。
+1. **需要登录**：扩展依赖已登录页面里的 `authorToken`；未登录时命令会返回明确的错误。
+2. **下载受账号流量配额限制**：免费账号下载流量用尽时 `v2/file/download_info` 返回 `code=5113`；上传/列表/管理操作不受影响。
+3. **回收站/彻底删除**：免费账号删除即永久清理；`restore`/`delete` 命令在有回收站权益的账号上才有效（接口形态已按前端源码实现）。
+4. **扩展权限较宽**：`host_permissions: ["<all_urls>"]` 是为了兼容预签名上传/下载的任意 CDN 域名；仅建议本机临时加载使用。
+5. **抗检测强度有限**：见 `docs/anti-detection.md`；不要把它当成“不可识别加密”的保证。
+6. **明文可压缩性**：已压缩/随机明文不会被 deflate 缩小，PNG 体积膨胀更明显。
